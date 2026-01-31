@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"math/rand"
 	"sync"
 	"time"
@@ -10,152 +13,234 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// This program mimics a beaver family collecting sticks for the winter. The
-// family members go out individually on excursions and collect sticks. Upon
-// returning, they record the number of sticks they collected in the database.
-// Each excursion is recorded in the database with the following information:
-//   - The ID of the excursion
-//   - The number of sticks collected.
-//
-// The family has found in the past that some excursions tend to take them far
-// away from home on multiday excursions. These will be recorded in the database
-// as multiple excursions.
-//   Eg, a three day excursion could be recorded as three records in the database:
-//     - { id: 12, sticks_collected: 10 }
-//     - { id: 12.1, sticks_collected: 18 }
-//     - { id: 12.2, sticks_collected: 3 }
-
+// This program mimics a beaver family collecting sticks for the winter.
+// Refactor goals: remove data races, avoid busy-waiting, and model multi-day
+// excursions explicitly so IDs remain consistent under concurrency.
+// Each excursion is recorded with an excursion_id and a segment number.
+// Multi-day excursions share the same excursion_id with segment = 1..N.
 type Job struct {
-	ID   int
-	Data string
+	ExcursionID int64
+	Segment     int
 }
 
 type JobQueue struct {
-	queue   []*Job
-	mu      sync.Mutex
-	workers int
-	done    chan struct{}
-	db      *sql.DB
+	// Channel-based queue replaces shared slice to avoid races and busy-spins.
+	jobs       chan Job
+	workers    int
+	db         *sql.DB
+	// Prepared statement reduces per-job parse/plan overhead.
+	insertStmt *sql.Stmt
+	// WaitGroup provides a deterministic, graceful shutdown.
+	wg         sync.WaitGroup
+	// stopOnce ensures Stop() is idempotent.
+	stopOnce   sync.Once
 }
 
+const (
+	// These constants are operational knobs for demo and testing.
+	workerCount = 5
+	queueBuffer = 16
+
+	// Timeouts prevent a stuck DB call from stalling all workers.
+	dbOpTimeout   = 2 * time.Second
+	schemaTimeout = 5 * time.Second
+
+	// Demo connection string; in production this should be configured.
+	dbConnString = "postgres://postgres:secret5@localhost:5432/postgres?sslmode=disable"
+)
+
 func NewJobQueue(workers int, dbConn *sql.DB) *JobQueue {
+	// Ensure a functional minimum; avoids surprising zero-worker configs.
+	if workers < 1 {
+		workers = 1
+	}
+	buffer := queueBuffer
+	// Keep the buffer at least equal to worker count to reduce short-term
+	// producer blocking while still applying backpressure when the system is busy.
+	if buffer < workers {
+		buffer = workers
+	}
+
 	return &JobQueue{
-		queue:   make([]*Job, 0),
+		jobs:    make(chan Job, buffer),
 		workers: workers,
-		done:    make(chan struct{}),
 		db:      dbConn,
 	}
 }
 
-// Adds a job to the queue
-func (jq *JobQueue) AddJob(job *Job) {
-	jq.queue = append(jq.queue, job)
+// StartProcessing launches the worker pool and prepares the shared statement
+// before any workers run to fail fast on DB errors.
+func (jq *JobQueue) StartProcessing(ctx context.Context) error {
+	stmt, err := jq.db.PrepareContext(ctx, `
+		INSERT INTO excursions (excursion_id, segment, sticks_collected)
+		VALUES ($1, $2, $3)
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare insert: %w", err)
+	}
+	jq.insertStmt = stmt
+
+	for i := 0; i < jq.workers; i++ {
+		jq.wg.Add(1)
+		go jq.worker(ctx, i)
+	}
+	return nil
 }
 
-// Starts worker pool
-func (jq *JobQueue) StartProcessing() {
-	for i := 0; i < jq.workers; i++ {
-		go jq.worker(i)
+// AddJob enqueues a job in a concurrency-safe way and supports cancellation.
+// This avoids races from shared slices and provides backpressure when the
+// channel is full.
+func (jq *JobQueue) AddJob(ctx context.Context, job Job) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case jq.jobs <- job:
+		return nil
 	}
 }
 
-func (jq *JobQueue) worker(id int) {
+// Stop stops accepting jobs and waits for workers to finish. Closing the
+// channel allows workers to drain outstanding jobs before exiting.
+func (jq *JobQueue) Stop() {
+	jq.stopOnce.Do(func() {
+		close(jq.jobs)
+	})
+	jq.wg.Wait()
+
+	if jq.insertStmt != nil {
+		_ = jq.insertStmt.Close()
+		jq.insertStmt = nil
+	}
+}
+
+func (jq *JobQueue) worker(ctx context.Context, id int) {
+	defer jq.wg.Done()
+	// Use a per-worker RNG to avoid contention on the global rand mutex.
+	rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(id)))
+
 	for {
 		select {
-		case <-jq.done:
-			fmt.Println("Worker", id, "exiting")
+		// Context allows clean shutdowns without leaking goroutines.
+		case <-ctx.Done():
+			log.Printf("worker %d exiting: %v", id, ctx.Err())
 			return
-		default:
-			jq.mu.Lock()
-			if len(jq.queue) > 0 {
-				job := jq.queue[0]
-				jq.queue = jq.queue[1:]
-				jq.mu.Unlock()
-				fmt.Printf("Worker %d processing job: %d\n", id, job.ID)
-
-				// Simulate the work of the beaver...we're just sleeping here for a random amount of time
-				sleepTime := time.Duration(5+rand.Intn(100)) * time.Millisecond
-				time.Sleep(sleepTime)
-				// OK, work is done, let's log it.
-
-				// Get the next available ID
-				var maxID string
-				err := jq.db.QueryRow("SELECT COALESCE(MAX(id), '0') FROM excursions").Scan(&maxID)
-				if err != nil {
-					fmt.Printf("Error getting max ID: %v\n", err)
-					continue
-				}
-
-				// Convert maxID to int and increment
-				var nextIDInt int
-				fmt.Sscanf(maxID, "%d", &nextIDInt)
-				nextIDInt++
-				nextID := fmt.Sprintf("%d", nextIDInt)
-
-				fmt.Printf("Worker %d processed job: %v - logging as %v\n", id, job.ID, nextID)
-
-				// Record the job execution
-				_, err = jq.db.Exec(
-					"INSERT INTO excursions (id, sticks_collected) VALUES ($1, $2)",
-					nextID,
-					rand.Intn(10),
-				)
-				if err != nil {
-					fmt.Printf("Error recording job: %v\n", err)
-				}
-			} else {
-				jq.mu.Unlock()
+		case job, ok := <-jq.jobs:
+			if !ok {
+				log.Printf("worker %d exiting", id)
+				return
+			}
+			if err := jq.processJob(ctx, id, job, rng); err != nil {
+				log.Printf("worker %d: %v", id, err)
 			}
 		}
 	}
 }
 
-// Stops workers
-func (jq *JobQueue) Stop() {
-	close(jq.done)
-	time.Sleep(time.Millisecond * 100)
+func (jq *JobQueue) processJob(ctx context.Context, workerID int, job Job, rng *rand.Rand) error {
+	// Simulate work; in real systems this would be the domain-specific task.
+	sleepTime := time.Duration(5+rng.Intn(100)) * time.Millisecond
+	time.Sleep(sleepTime)
+
+	sticks := rng.Intn(10)
+
+	// Per-operation timeout keeps a single slow DB call from stalling workers.
+	opCtx, cancel := context.WithTimeout(ctx, dbOpTimeout)
+	defer cancel()
+
+	if jq.insertStmt == nil {
+		return errors.New("insert statement not initialized")
+	}
+
+	// Use explicit columns to avoid lossy string ID parsing and collisions.
+	_, err := jq.insertStmt.ExecContext(opCtx, job.ExcursionID, job.Segment, sticks)
+	if err != nil {
+		return fmt.Errorf("record excursion %d.%d: %w", job.ExcursionID, job.Segment, err)
+	}
+
+	log.Printf(
+		"worker %d recorded excursion %d.%d with %d sticks",
+		workerID, job.ExcursionID, job.Segment, sticks,
+	)
+	return nil
 }
 
-// The main function here serves mainly as a demonstration/harness of the core functionality so that
-// we can run it and see it in action. Don't worry too too much about reviewing this part unless you
-// really want to.
-func main() {
-	// Setup database connection. Don't worry about this and the implications of the hardcoded password,
-	// it's just for this example.
-	db, err := sql.Open("postgres", "postgres://postgres:secret5@localhost:5432/postgres?sslmode=disable")
-	if err != nil {
-		panic(err)
-	}
-	defer db.Close()
+func setupDatabase(ctx context.Context, db *sql.DB) error {
+	opCtx, cancel := context.WithTimeout(ctx, schemaTimeout)
+	defer cancel()
 
-	// Create the table if it doesn't exist. Don't worry about the fact we're creating the table here,
-	// normally this would have been done by a migration. If you have comments about the schema though,
-	// fire away!
-	_, err = db.Exec(`
+	_, err := db.ExecContext(opCtx, `
 		CREATE TABLE IF NOT EXISTS excursions (
-			-- Store the ID as a string so that we can support multiday excursions.
-			id TEXT PRIMARY KEY,
-			sticks_collected BIGINT
+			-- Composite key models multi-day excursions without string ID hacks.
+			excursion_id BIGINT NOT NULL,
+			segment INT NOT NULL,
+			sticks_collected BIGINT NOT NULL,
+			-- Timestamp helps with debugging, auditability, and ordering.
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (excursion_id, segment)
 		);
+		-- Demo-only cleanup; production systems would not truncate like this.
 		TRUNCATE TABLE excursions;
 	`)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("setup database: %w", err)
+	}
+	return nil
+}
+
+// The main function serves as a demonstration/harness of the core functionality.
+func main() {
+	// Context is the standard way to manage cancellation in Go services.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	db, err := sql.Open("postgres", dbConnString)
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	defer db.Close()
+
+	// Pool sizing keeps concurrency bounded and avoids DB overload.
+	db.SetMaxOpenConns(workerCount + 2)
+	db.SetMaxIdleConns(workerCount)
+	db.SetConnMaxLifetime(5 * time.Minute)
+
+	// Fail fast if the DB isn't reachable before starting workers.
+	if err := db.PingContext(ctx); err != nil {
+		log.Fatalf("ping database: %v", err)
 	}
 
-	queue := NewJobQueue(5, db)
-	queue.StartProcessing()
-
-	for i := 0; i < 5; i++ {
-		queue.AddJob(&Job{ID: i, Data: fmt.Sprintf("Job %d", i)})
+	if err := setupDatabase(ctx, db); err != nil {
+		log.Fatalf("setup database: %v", err)
 	}
 
-	// Allow some jobs to process and then stop the workers. Normally we'd
-	// probably be running this for a long time and jobs would get added to the
-	// queue as they come in. Here, we're just giving the workers a chance to
-	// process a few jobs and then stopping them as a runnable demonstration. The
-	// queue-stoppage would be normally called by a signal or event handler of
-	// some sort.
-	time.Sleep(time.Second)
+	queue := NewJobQueue(workerCount, db)
+	if err := queue.StartProcessing(ctx); err != nil {
+		log.Fatalf("start workers: %v", err)
+	}
+
+	// Sample data: multiple excursions with varying durations.
+	excursions := []struct {
+		id   int64
+		days int
+	}{
+		{id: 1, days: 1},
+		{id: 2, days: 3},
+		{id: 3, days: 1},
+		{id: 4, days: 2},
+	}
+
+	for _, ex := range excursions {
+		for segment := 1; segment <= ex.days; segment++ {
+			job := Job{
+				ExcursionID: ex.id,
+				Segment:     segment,
+			}
+			if err := queue.AddJob(ctx, job); err != nil {
+				log.Printf("enqueue job %d.%d: %v", ex.id, segment, err)
+			}
+		}
+	}
+
+	// Clean shutdown: stop accepting work and wait for completion.
 	queue.Stop()
 }
